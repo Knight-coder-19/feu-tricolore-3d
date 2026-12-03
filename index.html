@@ -2,12 +2,13 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
 <title>TP2 - Carrefour à feux 3D</title>
 <style>
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; background: #0b0d12; overflow: hidden; font-family: system-ui, sans-serif; }
-  canvas#c { display: block; width: 100vw; height: 100vh; }
+  canvas#c { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
   #hud {
     position: fixed; top: 14px; left: 14px; width: 270px; padding: 14px 16px;
     background: rgba(14, 17, 24, .72); backdrop-filter: blur(10px);
@@ -33,6 +34,29 @@
   .dot.g.on { background: #30d158; box-shadow: 0 0 8px #30d158; }
   #hint { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); color: rgba(255,255,255,.55); font-size: 12px; pointer-events: none; }
   #err { position: fixed; inset: 0; display: none; place-items: center; color: #ff8a80; padding: 30px; text-align: center; }
+  #hudHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #hudHead h1 { margin: 0 0 10px; }
+  #hudToggle { display: none; }
+
+  /* Telephone : volet en bas de l'ecran, replie par defaut */
+  @media (max-width: 700px), (pointer: coarse) and (max-width: 900px) {
+    #hud {
+      top: auto; left: 0; right: 0; bottom: 0; width: auto; box-sizing: border-box;
+      padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+      border-radius: 16px 16px 0 0; border-width: 1px 0 0;
+      max-height: 58dvh; overflow-y: auto; font-size: 14px;
+    }
+    #hudHead h1 { font-size: 14px; margin: 0 0 6px; }
+    #hudToggle { display: block; padding: 4px 12px; font-size: 16px; line-height: 1; }
+    #hud.open #hudToggle { transform: rotate(180deg); }
+    #sigs { display: flex; gap: 18px; }
+    #sigs .sig { margin: 2px 0; }
+    #panelBody { display: none; }
+    #hud.open #panelBody { display: block; }
+    button { min-height: 40px; padding: 8px 12px; font-size: 14px; }
+    label input { height: 28px; }
+    #hint { display: none; }
+  }
 </style>
 <script type="importmap">
 { "imports": {
@@ -45,10 +69,12 @@
 <canvas id="c"></canvas>
 
 <div id="hud">
-  <h1>Carrefour à feux 3D</h1>
-  <div class="sig"><span>Feu A</span><div class="box" id="sigA"><i class="dot r"></i><i class="dot o"></i><i class="dot g"></i></div><span id="cdA"></span></div>
-  <div class="sig"><span>Feu B</span><div class="box" id="sigB"><i class="dot r"></i><i class="dot o"></i><i class="dot g"></i></div><span id="cdB"></span></div>
-
+  <div id="hudHead"><h1>Carrefour à feux 3D</h1><button id="hudToggle" aria-label="Réglages">▲</button></div>
+  <div id="sigs">
+    <div class="sig"><span>Feu A</span><div class="box" id="sigA"><i class="dot r"></i><i class="dot o"></i><i class="dot g"></i></div><span id="cdA"></span></div>
+    <div class="sig"><span>Feu B</span><div class="box" id="sigB"><i class="dot r"></i><i class="dot o"></i><i class="dot g"></i></div><span id="cdB"></span></div>
+  </div>
+  <div id="panelBody">
   <h2>Mode</h2>
   <div class="row" id="modes">
     <button data-v="coord" class="on">Coordination</button>
@@ -75,6 +101,7 @@
   <label>Orange <output id="oO">1.0 s</output><input id="rO" type="range" min="0.5" max="3" step="0.5" value="1"></label>
   <label>Trafic <output id="oD">50 %</output><input id="rD" type="range" min="0" max="100" step="5" value="50"></label>
   <label>Vitesse <output id="oS">1.0x</output><input id="rS" type="range" min="0.5" max="3" step="0.5" value="1"></label>
+  </div>
 </div>
 <div id="hint">Souris : tourner / zoomer / déplacer</div>
 <div id="err"></div>
@@ -113,7 +140,8 @@ try {
   err.style.display = 'grid'; err.textContent = 'WebGL indisponible : ' + e.message;
   throw e;
 }
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const MOBILE = matchMedia('(max-width: 700px), (pointer: coarse)').matches;   // telephone / tablette
+renderer.setPixelRatio(Math.min(devicePixelRatio, MOBILE ? 1.5 : 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -138,7 +166,7 @@ controls.update();
 /* Post-traitement (bloom pour les feux)                               */
 /* ------------------------------------------------------------------ */
 const rt = new THREE.WebGLRenderTarget(innerWidth * renderer.getPixelRatio(), innerHeight * renderer.getPixelRatio(),
-  { type: THREE.HalfFloatType, samples: 4 });
+  { type: THREE.HalfFloatType, samples: MOBILE ? 2 : 4 });
 const composer = new EffectComposer(renderer, rt);
 composer.addPass(new RenderPass(scene, camera));
 const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.15, 0.6, 1.2);
@@ -161,7 +189,7 @@ let envRT = null;
 
 const sun = new THREE.DirectionalLight(0xfff1dc, 3);
 sun.castShadow = true;
-sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.mapSize.set(MOBILE ? 2048 : 4096, MOBILE ? 2048 : 4096);
 const sc = sun.shadow.camera;
 sc.left = -100; sc.right = 100; sc.top = 100; sc.bottom = -100; sc.near = 10; sc.far = 400;
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.05;
@@ -628,10 +656,15 @@ const CAMS = {
   aerienne:  { pos: new THREE.Vector3(1, 115, 14),    tgt: new THREE.Vector3(0, 0, 0),     fov: 45 },
   tele:      { pos: new THREE.Vector3(-8.5, 3.4, 78), tgt: new THREE.Vector3(1.8, 4.2, 8.8), fov: 14 },
 };
+// En portrait l'ecran est etroit : on elargit le champ vertical pour garder la scene visible.
+let baseFov = 45;
+const fovFor = b => { const a = innerWidth / innerHeight; return a < 1 ? Math.min(78, b / a * 0.8) : b; };
+function applyFov() { camera.fov = fovFor(baseFov); camera.updateProjectionMatrix(); }
+
 let tween = null;
 function goCam(name) {
   const p = CAMS[name];
-  tween = { t: 0, p0: camera.position.clone(), t0: controls.target.clone(), f0: camera.fov, ...p };
+  tween = { t: 0, p0: camera.position.clone(), t0: controls.target.clone(), f0: baseFov, ...p };
 }
 function updateCam(dt) {
   if (!tween) return;
@@ -639,8 +672,8 @@ function updateCam(dt) {
   const k = tween.t * tween.t * (3 - 2 * tween.t);
   camera.position.lerpVectors(tween.p0, tween.pos, k);
   controls.target.lerpVectors(tween.t0, tween.tgt, k);
-  camera.fov = tween.f0 + (tween.fov - tween.f0) * k;
-  camera.updateProjectionMatrix();
+  baseFov = tween.f0 + (tween.fov - tween.f0) * k;
+  applyFov();
   if (tween.t >= 1) tween = null;
 }
 controls.addEventListener('start', () => { tween = null; });
@@ -683,7 +716,7 @@ function updateHUD() {
 }
 
 addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  camera.aspect = innerWidth / innerHeight; applyFov();
   renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
 });
@@ -692,12 +725,15 @@ addEventListener('resize', () => {
 /* Boucle                                                              */
 /* ------------------------------------------------------------------ */
 setTime('jour');
+applyFov();
+document.getElementById('hudToggle').addEventListener('click', () => document.getElementById('hud').classList.toggle('open'));
 {   // parametres d'URL : ?cam=tele&t=nuit&mode=nuit (pratique pour les captures)
   const q = new URLSearchParams(location.search);
   const click = (id, v) => document.querySelector(`#${id} button[data-v="${v}"]`)?.click();
   if (q.get('t')) click('times', q.get('t'));
   if (q.get('mode')) click('modes', q.get('mode'));
   if (q.get('cam')) { click('cams', q.get('cam')); if (tween) tween.t = 1; }
+  if (q.get('open')) document.getElementById('hud').classList.add('open');
   if (q.get('warm')) { const w = +q.get('warm'); for (let t = 0; t < w; t += 0.05) { S.simT += 0.05; updateSignals(); updateTraffic(0.05); } }
 }
 let last = performance.now();
