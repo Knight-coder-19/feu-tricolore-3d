@@ -101,6 +101,8 @@
   <label>Orange <output id="oO">1.0 s</output><input id="rO" type="range" min="0.5" max="3" step="0.5" value="1"></label>
   <label>Trafic <output id="oD">50 %</output><input id="rD" type="range" min="0" max="100" step="5" value="50"></label>
   <label>Vitesse <output id="oS">1.0x</output><input id="rS" type="range" min="0.5" max="3" step="0.5" value="1"></label>
+  <label>Route humide <output id="oW">30 %</output><input id="rW" type="range" min="0" max="100" step="5" value="30"></label>
+  <label>Piétons <output id="oP">40 %</output><input id="rP" type="range" min="0" max="100" step="5" value="40"></label>
   </div>
 </div>
 <div id="hint">Souris : tourner / zoomer / déplacer</div>
@@ -114,6 +116,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ------------------------------------------------------------------ */
 /* Constantes de la scène                                              */
@@ -126,7 +129,7 @@ const STOP_S = -8.2;          // la ligne d'arret est a 8.2 m du centre
 const SPAWN = 130;            // les voitures apparaissent a 130 m
 const BR = 3.5;               // freinage confortable (m/s2)
 
-const S = { mode: 'coord', g: 3, o: 1, density: 0.5, speed: 1, simT: 0 };
+const S = { mode: 'coord', g: 3, o: 1, density: 0.5, speed: 1, simT: 0, ped: 0.4 };
 
 /* ------------------------------------------------------------------ */
 /* Renderer, scène, caméra                                             */
@@ -310,6 +313,40 @@ const matZebra = new THREE.MeshStandardMaterial({ map: toTex(zebraCanvas()), tra
 const matLine = new THREE.MeshStandardMaterial({ color: 0xeeeee4, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -2 });
 const matSlab = new THREE.MeshStandardMaterial({ map: toTex(concreteCanvas(), 80, 80), roughness: 0.92 });
 
+// Route mouillee : carte de rugosite avec flaques + assombrissement. Le ciel s'y reflete via l'environnement.
+function roughCanvas() {
+  const c = cv(512, 512), g = c.getContext('2d');
+  g.fillStyle = 'rgb(224,224,224)'; g.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 9; i++) {                       // quelques flaques, chacune faite de disques qui se chevauchent
+    const cx = rnd() * 512, cy = rnd() * 512, n = 5 + Math.floor(rnd() * 5), R = 25 + rnd() * 45;
+    for (let k = 0; k < n; k++) {
+      const x = cx + (rnd() - 0.5) * R * 1.6, y = cy + (rnd() - 0.5) * R * 0.9, r = R * (0.35 + rnd() * 0.5);
+      for (const dx of [-512, 0, 512]) for (const dy of [-512, 0, 512]) {
+        const gr = g.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
+        gr.addColorStop(0, 'rgba(20,20,20,0.95)'); gr.addColorStop(0.7, 'rgba(45,45,45,0.7)'); gr.addColorStop(1, 'rgba(224,224,224,0)');
+        g.fillStyle = gr; g.fillRect(x + dx - r, y + dy - r, 2 * r, 2 * r);
+      }
+    }
+  }
+  for (let i = 0; i < 9000; i++) {                    // grain : la surface reste irreguliere
+    const v = 150 + rnd() * 74 | 0; g.fillStyle = `rgba(${v},${v},${v},0.5)`; g.fillRect(rnd() * 512, rnd() * 512, 2, 2);
+  }
+  return c;
+}
+const puddleRoad = toTex(roughCanvas(), 1, ARM_LEN / 24, false);
+const puddleInter = toTex(roughCanvas(), 0.45, 0.45, false);
+function setWet(w) {
+  const wet = w > 0.03;
+  for (const [m, tex] of [[matRoad, puddleRoad], [matInter, puddleInter]]) {
+    m.roughnessMap = wet ? tex : null;
+    m.roughness = wet ? 1 - 0.5 * w : 0.93;
+    m.color.setScalar(1 - 0.4 * w);
+    m.needsUpdate = true;
+  }
+  matSlab.roughness = 0.92 - 0.35 * w; matSlab.color.setScalar(1 - 0.3 * w);
+  matZebra.roughness = 0.8 - 0.4 * w; matLine.roughness = 0.8 - 0.4 * w;
+}
+
 const inter = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, ROAD_W), matInter);
 inter.rotation.x = -Math.PI / 2; inter.position.y = 0.002; inter.receiveShadow = true;
 scene.add(inter);
@@ -326,6 +363,7 @@ for (const a of ARM) {
   const g = new THREE.Group();
   g.rotation.y = a.theta;
   scene.add(g);
+  a.group = g;
   const road = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, ARM_LEN), matRoad);
   road.rotation.x = -Math.PI / 2; road.position.set(0, 0.001, HALF + ARM_LEN / 2); road.receiveShadow = true;
   g.add(road);
@@ -526,59 +564,132 @@ function updateSignals() {
 /* Voitures                                                            */
 /* ------------------------------------------------------------------ */
 const PALETTE = [0xf2f2f2, 0xd9dce0, 0x16181c, 0x8b1a1a, 0x1c3a73, 0x2c4a36, 0xc9a227, 0x6b6f76, 0xe5e5e5, 0x7a1f3d];
-const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0a121a, metalness: 0.9, roughness: 0.05, clearcoat: 1 });
-const tireMat = new THREE.MeshStandardMaterial({ color: 0x0f0f10, roughness: 0.95 });
-const hubMat = new THREE.MeshStandardMaterial({ color: 0xb0b4ba, metalness: 0.9, roughness: 0.3 });
-const headMat = new THREE.MeshStandardMaterial({ color: 0xdddddd, emissive: 0xfff2d0, emissiveIntensity: 0.3, roughness: 0.2 });
+const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0a121a, metalness: 0.9, roughness: 0.04, clearcoat: 1 });
+const tireMat = new THREE.MeshStandardMaterial({ color: 0x0d0d0e, roughness: 0.95 });
+const rimDarkMat = new THREE.MeshStandardMaterial({ color: 0x1b1c1f, roughness: 0.5, metalness: 0.6 });
+const hubMat = new THREE.MeshStandardMaterial({ color: 0xc4c8ce, metalness: 0.95, roughness: 0.22 });
+const trimMat = new THREE.MeshStandardMaterial({ color: 0x101113, roughness: 0.6, metalness: 0.2 });
+const plateMat = new THREE.MeshStandardMaterial({ color: 0xe8e8e0, roughness: 0.5 });
+const headMat = new THREE.MeshStandardMaterial({ color: 0xdddddd, emissive: 0xfff2d0, emissiveIntensity: 0.3, roughness: 0.15 });
 nightListeners.push(() => { headMat.emissiveIntensity = 0.3 + night * 9; });
-const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 20);
-const hubGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.26, 12);
-const KINDS = {
-  sedan: { L: 4.5, W: 1.82, bodyH: 0.62, cabin: { w: 1.58, h: 0.55, l: 2.3, z: -0.25 }, roof: true },
-  hatch: { L: 3.9, W: 1.78, bodyH: 0.66, cabin: { w: 1.56, h: 0.6, l: 2.1, z: -0.2 }, roof: true },
-  van:   { L: 5.2, W: 1.95, bodyH: 1.3, cabin: null, roof: false },
-};
+
+const tireGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.22, 28);
+const rimGeo = new THREE.CylinderGeometry(0.235, 0.235, 0.23, 24);
+const spokeGeo = new THREE.BoxGeometry(0.02, 0.4, 0.045);
+const capGeo = new THREE.CylinderGeometry(0.06, 0.06, 0.24, 12);
+const archGeo = new THREE.CircleGeometry(0.43, 28);
+const blobGeo = new THREE.SphereGeometry(1, 18, 12);
 const geoCache = {};
 function box(w, h, l) { const k = [w, h, l].join(); return geoCache[k] || (geoCache[k] = new THREE.BoxGeometry(w, h, l)); }
 
-function makeCar(kind, color) {
-  const K = KINDS[kind];
-  const g = new THREE.Group();
-  const bodyMat = new THREE.MeshPhysicalMaterial({ color, metalness: 0.65, roughness: 0.28, clearcoat: 1, clearcoatRoughness: 0.08 });
-  const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; g.add(m); return m; };
-  add(box(K.W, K.bodyH, K.L), bodyMat, 0, 0.3 + K.bodyH / 2, 0);
-  if (K.cabin) {
-    const c = K.cabin;
-    add(box(c.w, c.h, c.l), glassMat, 0, 0.3 + K.bodyH + c.h / 2, c.z);
-    add(box(c.w - 0.04, 0.06, c.l - 0.1), bodyMat, 0, 0.3 + K.bodyH + c.h + 0.02, c.z);
-  } else {
-    add(box(K.W - 0.1, 0.5, 0.06), glassMat, 0, 0.3 + K.bodyH - 0.2, K.L / 2 + 0.01);
-    add(box(K.W - 0.08, 0.5, K.L * 0.3), glassMat, 0, 0.3 + K.bodyH - 0.1, K.L / 2 - 0.9).scale.set(1.002, 1, 1);
-  }
-  const lamps = [-0.6, 0.6];
-  lamps.forEach(x => add(box(0.34, 0.14, 0.06), headMat, x, 0.3 + K.bodyH * 0.55, K.L / 2 + 0.02));
-  const tail = new THREE.MeshStandardMaterial({ color: 0x500000, emissive: 0xff1010, emissiveIntensity: 0.4, roughness: 0.3 });
-  lamps.forEach(x => add(box(0.4, 0.12, 0.06), tail, x * 1.1, 0.3 + K.bodyH * 0.6, -K.L / 2 - 0.02));
-  const wheels = [];
-  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
-    const w = new THREE.Group();
-    w.position.set(sx * (K.W / 2 - 0.08), 0.34, sz * K.L * 0.32);
-    const t = new THREE.Mesh(wheelGeo, tireMat); t.rotation.z = Math.PI / 2; t.castShadow = true;
-    const h = new THREE.Mesh(hubGeo, hubMat); h.rotation.z = Math.PI / 2;
-    w.add(t, h); g.add(w); wheels.push(w);
-  }
-  return { g, tail, bodyMat, wheels, len: K.L };
+// Extrude un profil lateral (z, y) sur toute la largeur, bords biseautes + normales adoucies.
+function profileGeo(pts, width, bevel = 0.05) {
+  const sh = new THREE.Shape();
+  sh.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) sh.lineTo(pts[i][0], pts[i][1]);
+  sh.closePath();
+  let geo = new THREE.ExtrudeGeometry(sh, { depth: Math.max(0.01, width - 2 * bevel), bevelEnabled: true,
+    bevelThickness: bevel, bevelSize: bevel, bevelSegments: 3, curveSegments: 1 });
+  geo.rotateY(-Math.PI / 2);
+  geo.translate(width / 2 - bevel, 0, 0);
+  geo = toCreasedNormals(geo, 0.7);
+  return geo;
 }
 
-const routes = ARM.map(a => ({
-  d: new THREE.Vector2(-a.o.x, -a.o.y), r: a.r, grp: a.grp, cars: [], timer: rnd() * 2,
+const KINDS = {
+  sedan: {
+    L: 4.5, W: 1.82,
+    lower: [[-2.25, .30], [2.25, .30], [2.27, .62], [2.12, .82], [1.0, .95], [-1.5, .95], [-2.15, .92], [-2.27, .66]],
+    cabin: [[1.02, .93], [.45, 1.40], [-.95, 1.42], [-1.55, .93]], roofZ: -0.25, roofL: 1.45, pillarZ: -0.1,
+  },
+  hatch: {
+    L: 3.9, W: 1.76,
+    lower: [[-1.95, .30], [1.95, .30], [1.97, .62], [1.82, .82], [.85, .95], [-1.8, .95], [-1.97, .70]],
+    cabin: [[.88, .93], [.40, 1.38], [-1.0, 1.42], [-1.78, .95]], roofZ: -0.3, roofL: 1.4, pillarZ: -0.15,
+  },
+  van: {
+    L: 5.2, W: 1.95,
+    lower: [[-2.6, .30], [2.6, .30], [2.62, .80], [2.4, 1.0], [1.5, 1.52], [1.38, 2.0], [-2.5, 2.05], [-2.62, 1.90]],
+    cabin: null,
+  },
+};
+const kindGeos = {};
+function getKind(kind) {
+  if (!kindGeos[kind]) {
+    const K = KINDS[kind];
+    kindGeos[kind] = { lower: profileGeo(K.lower, K.W), cabin: K.cabin ? profileGeo(K.cabin, K.W - 0.16, 0.03) : null };
+  }
+  return kindGeos[kind];
+}
+
+function makeCar(kind, color) {
+  const K = KINDS[kind], G = getKind(kind), L = K.L, W = K.W;
+  const g = new THREE.Group();
+  const inner = new THREE.Group();             // la carrosserie tangue au freinage, pas les roues
+  g.add(inner);
+  const bodyMat = new THREE.MeshPhysicalMaterial({ color, metalness: 0.65, roughness: 0.27, clearcoat: 1, clearcoatRoughness: 0.06 });
+  const add = (geo, mat, x, y, z, parent = inner) => {
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m;
+  };
+
+  add(G.lower, bodyMat, 0, 0, 0);
+  if (G.cabin) {
+    add(G.cabin, glassMat, 0, 0, 0);
+    add(box(W - 0.2, 0.05, K.roofL), bodyMat, 0, 1.43, K.roofZ);                      // toit
+    for (const sx of [-1, 1]) add(box(0.05, 0.42, 0.07), bodyMat, sx * (W / 2 - 0.1), 1.17, K.pillarZ); // montant B
+  } else {                                                                              // fourgon
+    const w = add(new THREE.PlaneGeometry(W - 0.3, 0.9), glassMat, 0, 1.26, 1.95);
+    w.rotation.x = -0.98; w.position.set(0, 1.27, 1.94);
+    for (const sx of [-1, 1]) add(box(0.02, 0.5, 0.9), glassMat, sx * (W / 2 + 0.003), 1.5, 1.0);
+  }
+
+  // Face avant
+  add(box(0.8, 0.2, 0.04), trimMat, 0, 0.58, L / 2 + 0.03);                             // calandre
+  add(box(W - 0.06, 0.14, 0.07), trimMat, 0, 0.4, L / 2 + 0.02);                        // pare-chocs avant
+  add(box(0.5, 0.12, 0.012), plateMat, 0, 0.45, L / 2 + 0.07);
+  for (const sx of [-1, 1]) {
+    const h = add(blobGeo, headMat, sx * (W / 2 - 0.3), 0.72, L / 2 - 0.03); h.scale.set(0.2, 0.075, 0.05);
+  }
+  // Face arriere
+  const tail = new THREE.MeshStandardMaterial({ color: 0x500000, emissive: 0xff1010, emissiveIntensity: 0.4, roughness: 0.3 });
+  add(box(W - 0.06, 0.14, 0.07), trimMat, 0, 0.4, -L / 2 - 0.02);
+  add(box(0.5, 0.12, 0.012), plateMat, 0, 0.62, -L / 2 - 0.045);
+  for (const sx of [-1, 1]) add(box(0.42, 0.11, 0.05), tail, sx * (W / 2 - 0.3), 0.86, -L / 2 - 0.02);
+  // Retros et lignes de portes
+  if (G.cabin) for (const sx of [-1, 1]) add(box(0.12, 0.09, 0.2), bodyMat, sx * (W / 2 + 0.06), 1.0, 0.75);
+  const doorZ = K.cabin ? [0.55, -0.45] : [1.1, -0.4];
+  for (const dz of doorZ) add(box(W + 0.006, 0.52, 0.012), trimMat, 0, 0.63, dz);
+
+  // Passages de roue + roues detaillees
+  const wheels = [];
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    const wz = sz * L * 0.31;
+    const arch = new THREE.Mesh(archGeo, trimMat);
+    arch.position.set(sx * (W / 2 + 0.012), 0.34, wz); arch.rotation.y = sx * Math.PI / 2;
+    g.add(arch);
+    const w = new THREE.Group();
+    w.position.set(sx * (W / 2 - 0.08), 0.34, wz);
+    const tire = new THREE.Mesh(tireGeo, tireMat); tire.rotation.z = Math.PI / 2; tire.castShadow = true; w.add(tire);
+    const rim = new THREE.Mesh(rimGeo, rimDarkMat); rim.rotation.z = Math.PI / 2; w.add(rim);
+    for (let i = 0; i < 5; i++) {
+      const sp = new THREE.Mesh(spokeGeo, hubMat);
+      sp.position.x = sx * 0.118; sp.rotation.x = i * Math.PI / 5; w.add(sp);
+    }
+    const cap = new THREE.Mesh(capGeo, hubMat); cap.rotation.z = Math.PI / 2; w.add(cap);
+    g.add(w); wheels.push(w);
+  }
+  return { g, inner, tail, bodyMat, wheels, len: L + 0.1 };
+}
+
+const routes = ARM.map((a, i) => ({
+  idx: i, d: new THREE.Vector2(-a.o.x, -a.o.y), r: a.r, grp: a.grp, cars: [], timer: rnd() * 2,
 }));
 
 function spawn(rt) {
   const kind = rnd() < 0.2 ? 'van' : rnd() < 0.5 ? 'sedan' : 'hatch';
   const col = PALETTE[Math.floor(rnd() * PALETTE.length)];
   const m = makeCar(kind, col);
-  const car = { ...m, s: -SPAWN, v: 9, vmax: 11 + rnd() * 3, lat: LANE + (rnd() - 0.5) * 0.3, braking: false, rt };
+  const car = { ...m, s: -SPAWN, v: 9, vmax: 11 + rnd() * 3, lat: LANE + (rnd() - 0.5) * 0.3, braking: false, pitch: 0, rt };
   scene.add(m.g);
   rt.cars.push(car);
 }
@@ -617,6 +728,7 @@ function updateRoute(rt, dt) {
       else if (sig.car === 'orange') must = dist >= brk;
       else if (sig.car === 'blink') must = rt.grp === 'B' && priorityApproaching();
       if (!must && sig.car !== 'blink' && dist < 25 && intersectionBusy(rt.grp)) must = true;
+      if (!must && pedBlock(rt.idx)) must = true;                 // pieton sur le passage
       if (must) vdes = Math.min(vdes, safeSpeed(dist - 0.8, 0));
     }
 
@@ -624,6 +736,8 @@ function updateRoute(rt, dt) {
     else c.v = Math.max(vdes, c.v - 7 * dt);
     c.braking = vdes < c.v - 0.2 || (c.v < 0.5 && vdes < 0.3);
     c.s += c.v * dt;
+    const tp = c.braking ? 0.03 : (c.v < vdes - 0.3 ? -0.015 : 0);       // tangage de la carrosserie
+    c.pitch += (tp - c.pitch) * Math.min(1, dt * 6); c.inner.rotation.x = c.pitch;
 
     c.g.position.set(rt.d.x * c.s + rt.r.x * c.lat, 0, rt.d.y * c.s + rt.r.y * c.lat);
     c.g.rotation.y = Math.atan2(rt.d.x, rt.d.y);
@@ -645,6 +759,113 @@ function updateTraffic(dt) {
       rt.timer = (1.2 + rnd() * 3.5) / S.density;
     }
     updateRoute(rt, dt);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Pietons, feux pietons                                               */
+/* ------------------------------------------------------------------ */
+const pedGo = [false, false, false, false];      // feu pieton vert, par branche
+const peds = [];
+const pedTimers = ARM.map(() => 2 + rnd() * 6);
+const CROSS_AX = 6.6;                            // distance du passage au centre
+const SIDE_U = 5.7;                              // bord du trottoir (lateral)
+
+// Feux pietons : deux mats par branche, tete tournee vers le passage
+const pedLampMats = ARM.map(() => ({
+  red: new THREE.MeshStandardMaterial({ color: 0x220000, emissive: 0xff2a1f, emissiveIntensity: 0 }),
+  green: new THREE.MeshStandardMaterial({ color: 0x002210, emissive: 0x2cff6a, emissiveIntensity: 0 }),
+}));
+{
+  const headG = new THREE.BoxGeometry(0.34, 0.6, 0.16);
+  const postG = new THREE.CylinderGeometry(0.04, 0.05, 2.6, 8);
+  const discG = new THREE.CircleGeometry(0.1, 20);
+  ARM.forEach((a, k) => {
+    for (const side of [-1, 1]) {
+      const post = new THREE.Group();
+      post.position.set(side * 6.3, 0.15, 5.1);                      // repere local de la branche
+      const pole = new THREE.Mesh(postG, poleMat); pole.position.y = 1.3; pole.castShadow = true; post.add(pole);
+      const head = new THREE.Group(); head.position.set(0, 2.45, 0);
+      head.rotation.y = -side * Math.PI / 2;                          // face au passage
+      const body = new THREE.Mesh(headG, bodyMatSig); body.castShadow = true; head.add(body);
+      const r = new THREE.Mesh(discG, pedLampMats[k].red); r.position.set(0, 0.15, 0.082); head.add(r);
+      const gr = new THREE.Mesh(discG, pedLampMats[k].green); gr.position.set(0, -0.15, 0.082); head.add(gr);
+      post.add(head);
+      a.group.add(post);
+    }
+  });
+}
+
+const pedCloth = [0x2b3a55, 0x7a2e2e, 0x3d5a3d, 0x4a4a4f, 0xb08d3a, 0x6b4f7a, 0x22252b, 0x8a8f96];
+const pedSkin = [0xf1c9a5, 0xd9a577, 0xa8714a, 0x7a4b2d, 0x4d2f1c];
+const legG = new THREE.CapsuleGeometry(0.075, 0.7, 4, 10);
+const torsoG = new THREE.CapsuleGeometry(0.17, 0.42, 4, 12);
+const armG = new THREE.CapsuleGeometry(0.05, 0.5, 4, 8);
+const headG2 = new THREE.SphereGeometry(0.115, 16, 12);
+
+function makePed() {
+  const g = new THREE.Group();
+  const cloth = new THREE.MeshStandardMaterial({ color: pedCloth[Math.floor(rnd() * pedCloth.length)], roughness: 0.85 });
+  const pants = new THREE.MeshStandardMaterial({ color: [0x1d2230, 0x3a3a3a, 0x2c3e5c, 0x5b4a3a][Math.floor(rnd() * 4)], roughness: 0.85 });
+  const skin = new THREE.MeshStandardMaterial({ color: pedSkin[Math.floor(rnd() * pedSkin.length)], roughness: 0.7 });
+  const mesh = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; return m; };
+  const legs = [-1, 1].map(s => { const p = new THREE.Group(); p.position.set(s * 0.1, 0.9, 0); p.add(mesh(legG, pants, 0, -0.42, 0)); g.add(p); return p; });
+  g.add(mesh(torsoG, cloth, 0, 1.2, 0));
+  g.add(mesh(headG2, skin, 0, 1.7, 0));
+  const arms = [-1, 1].map(s => { const p = new THREE.Group(); p.position.set(s * 0.23, 1.5, 0); p.add(mesh(armG, cloth, 0, -0.3, 0)); g.add(p); return p; });
+  const scale = 0.93 + rnd() * 0.14;
+  g.scale.setScalar(scale);
+  return { g, legs, arms };
+}
+
+function pedActive(k) { return peds.some(p => p.arm === k && p.state === 'cross'); }
+function pedBlock(j) { return pedActive(j) || pedActive((j + 2) % 4); }   // bloque une route : son passage ou celui de sa sortie
+
+function zebraClear(k) {
+  for (const c of routes[k].cars) if (c.s + c.len / 2 > STOP_S && c.s - c.len / 2 < -4.5) return false;
+  for (const c of routes[(k + 2) % 4].cars) if (c.s - c.len / 2 < 9.5 && c.s + c.len / 2 > -6.5) return false;
+  return true;
+}
+
+function updatePeds(dt) {
+  ARM.forEach((a, k) => {
+    pedGo[k] = S.mode === 'urgence' || (S.mode === 'coord' && SIG[a.grp].car === 'red' && phaseInfo[a.grp] >= 1.0);
+    pedLampMats[k].green.emissiveIntensity = pedGo[k] ? 4 : 0;
+    pedLampMats[k].red.emissiveIntensity = pedGo[k] ? 0 : 4;
+
+    pedTimers[k] -= dt;
+    if (pedTimers[k] <= 0) {
+      if (S.ped > 0 && peds.filter(p => p.arm === k).length < 2 && peds.length < 12) {
+        const side = rnd() < 0.5 ? -1 : 1;
+        const m = makePed();
+        scene.add(m.g);
+        peds.push({ ...m, arm: k, side, state: 'wait', u: side * SIDE_U, ax: CROSS_AX + (rnd() - 0.5) * 1.1, speed: 1.35 + rnd() * 0.3, ph: rnd() * 6 });
+      }
+      pedTimers[k] = (10 + rnd() * 18) / Math.max(0.05, S.ped);
+    }
+  });
+
+  for (let i = peds.length - 1; i >= 0; i--) {
+    const p = peds[i], a = ARM[p.arm];
+    let fx, fz, moving = true;
+    if (p.state === 'wait') {
+      moving = false; fx = -p.side * a.r.x; fz = -p.side * a.r.y;
+      if (pedGo[p.arm] && zebraClear(p.arm)) p.state = 'cross';
+    } else if (p.state === 'cross') {
+      p.u -= p.side * p.speed * dt;
+      fx = -p.side * a.r.x; fz = -p.side * a.r.y;
+      if (p.u * p.side <= -SIDE_U) { p.u = -p.side * (SIDE_U + 0.6); p.state = 'leave'; }
+    } else {
+      p.ax += p.speed * dt;
+      fx = a.o.x; fz = a.o.y;
+      if (p.ax > 26) { scene.remove(p.g); peds.splice(i, 1); continue; }
+    }
+    if (moving) p.ph += dt * p.speed * 5.2;
+    const sw = moving ? Math.sin(p.ph) * 0.55 : 0;
+    p.legs[0].rotation.x = sw; p.legs[1].rotation.x = -sw;
+    p.arms[0].rotation.x = -sw * 0.8; p.arms[1].rotation.x = sw * 0.8;
+    p.g.position.set(a.o.x * p.ax + a.r.x * p.u, 0.15 + (moving ? Math.abs(Math.sin(p.ph)) * 0.02 : 0), a.o.y * p.ax + a.r.y * p.u);
+    p.g.rotation.y = Math.atan2(fx, fz);
   }
 }
 
@@ -702,6 +923,8 @@ bindRange('rG', 'oG', v => v.toFixed(1) + ' s', v => { S.g = v; });
 bindRange('rO', 'oO', v => v.toFixed(1) + ' s', v => { S.o = v; });
 bindRange('rD', 'oD', v => v + ' %', v => { S.density = v / 100; });
 bindRange('rS', 'oS', v => v.toFixed(1) + 'x', v => { S.speed = v; });
+bindRange('rW', 'oW', v => v + ' %', v => setWet(v / 100));
+bindRange('rP', 'oP', v => v + ' %', v => { S.ped = v / 100; });
 
 const hudDots = { A: document.getElementById('sigA').children, B: document.getElementById('sigB').children };
 const hudCd = { A: document.getElementById('cdA'), B: document.getElementById('cdB') };
@@ -734,7 +957,12 @@ document.getElementById('hudToggle').addEventListener('click', () => document.ge
   if (q.get('mode')) click('modes', q.get('mode'));
   if (q.get('cam')) { click('cams', q.get('cam')); if (tween) tween.t = 1; }
   if (q.get('open')) document.getElementById('hud').classList.add('open');
-  if (q.get('warm')) { const w = +q.get('warm'); for (let t = 0; t < w; t += 0.05) { S.simT += 0.05; updateSignals(); updateTraffic(0.05); } }
+  if (q.get('cp')) {            // ?cp=x,y,z&ct=x,y,z&fov=n : camera libre (captures de test)
+    camera.position.set(...q.get('cp').split(',').map(Number));
+    controls.target.set(...(q.get('ct') || '0,1,0').split(',').map(Number));
+    baseFov = +(q.get('fov') || 45); applyFov(); controls.update();
+  }
+  if (q.get('warm')) { const w = +q.get('warm'); for (let t = 0; t < w; t += 0.05) { S.simT += 0.05; updateSignals(); updateTraffic(0.05); updatePeds(0.05); } }
 }
 let last = performance.now();
 function frame(now) {
@@ -745,6 +973,7 @@ function frame(now) {
     S.simT += dt;
     updateSignals();
     updateTraffic(dt);
+    updatePeds(dt);
   }
   updateCam(rdt);
   controls.update();
