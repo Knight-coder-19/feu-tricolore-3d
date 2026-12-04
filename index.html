@@ -101,7 +101,6 @@
   <label>Orange <output id="oO">1.0 s</output><input id="rO" type="range" min="0.5" max="3" step="0.5" value="1"></label>
   <label>Trafic <output id="oD">50 %</output><input id="rD" type="range" min="0" max="100" step="5" value="50"></label>
   <label>Vitesse <output id="oS">1.0x</output><input id="rS" type="range" min="0.5" max="3" step="0.5" value="1"></label>
-  <label>Route humide <output id="oW">30 %</output><input id="rW" type="range" min="0" max="100" step="5" value="30"></label>
   <label>Piétons <output id="oP">40 %</output><input id="rP" type="range" min="0" max="100" step="5" value="40"></label>
   </div>
 </div>
@@ -116,7 +115,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { toCreasedNormals, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ------------------------------------------------------------------ */
 /* Constantes de la scène                                              */
@@ -313,40 +312,6 @@ const matZebra = new THREE.MeshStandardMaterial({ map: toTex(zebraCanvas()), tra
 const matLine = new THREE.MeshStandardMaterial({ color: 0xeeeee4, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -2 });
 const matSlab = new THREE.MeshStandardMaterial({ map: toTex(concreteCanvas(), 80, 80), roughness: 0.92 });
 
-// Route mouillee : carte de rugosite avec flaques + assombrissement. Le ciel s'y reflete via l'environnement.
-function roughCanvas() {
-  const c = cv(512, 512), g = c.getContext('2d');
-  g.fillStyle = 'rgb(224,224,224)'; g.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 9; i++) {                       // quelques flaques, chacune faite de disques qui se chevauchent
-    const cx = rnd() * 512, cy = rnd() * 512, n = 5 + Math.floor(rnd() * 5), R = 25 + rnd() * 45;
-    for (let k = 0; k < n; k++) {
-      const x = cx + (rnd() - 0.5) * R * 1.6, y = cy + (rnd() - 0.5) * R * 0.9, r = R * (0.35 + rnd() * 0.5);
-      for (const dx of [-512, 0, 512]) for (const dy of [-512, 0, 512]) {
-        const gr = g.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
-        gr.addColorStop(0, 'rgba(20,20,20,0.95)'); gr.addColorStop(0.7, 'rgba(45,45,45,0.7)'); gr.addColorStop(1, 'rgba(224,224,224,0)');
-        g.fillStyle = gr; g.fillRect(x + dx - r, y + dy - r, 2 * r, 2 * r);
-      }
-    }
-  }
-  for (let i = 0; i < 9000; i++) {                    // grain : la surface reste irreguliere
-    const v = 150 + rnd() * 74 | 0; g.fillStyle = `rgba(${v},${v},${v},0.5)`; g.fillRect(rnd() * 512, rnd() * 512, 2, 2);
-  }
-  return c;
-}
-const puddleRoad = toTex(roughCanvas(), 1, ARM_LEN / 24, false);
-const puddleInter = toTex(roughCanvas(), 0.45, 0.45, false);
-function setWet(w) {
-  const wet = w > 0.03;
-  for (const [m, tex] of [[matRoad, puddleRoad], [matInter, puddleInter]]) {
-    m.roughnessMap = wet ? tex : null;
-    m.roughness = wet ? 1 - 0.5 * w : 0.93;
-    m.color.setScalar(1 - 0.4 * w);
-    m.needsUpdate = true;
-  }
-  matSlab.roughness = 0.92 - 0.35 * w; matSlab.color.setScalar(1 - 0.3 * w);
-  matZebra.roughness = 0.8 - 0.4 * w; matLine.roughness = 0.8 - 0.4 * w;
-}
-
 const inter = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, ROAD_W), matInter);
 inter.rotation.x = -Math.PI / 2; inter.position.y = 0.002; inter.receiveShadow = true;
 scene.add(inter);
@@ -430,29 +395,106 @@ for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
 /* Arbres et lampadaires                                               */
 /* ------------------------------------------------------------------ */
 {
-  const trunkG = new THREE.CylinderGeometry(0.15, 0.22, 3, 8);
-  const trunkM = new THREE.MeshStandardMaterial({ color: 0x4a3828, roughness: 1 });
-  const leafG = new THREE.IcosahedronGeometry(1, 2);
-  const leafMs = [0x3d6b2c, 0x4a7a34, 0x32592a].map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.9 }));
+  // --- Textures : ecorce et amas de feuilles (transparent) ---
+  const barkC = cv(128, 256), bg = barkC.getContext('2d');
+  bg.fillStyle = '#5a4a3b'; bg.fillRect(0, 0, 128, 256);
+  for (let i = 0; i < 420; i++) {
+    const x = rnd() * 128, y = rnd() * 256, h = 20 + rnd() * 90, v = rnd();
+    bg.fillStyle = v < 0.6 ? `rgba(25,18,12,${0.15 + rnd() * 0.35})` : `rgba(140,120,100,${0.08 + rnd() * 0.2})`;
+    bg.fillRect(x, y, 1 + rnd() * 3, h);
+  }
+  const barkTex = toTex(barkC, 1, 1);
+  const barkMat = new THREE.MeshStandardMaterial({ map: barkTex, bumpMap: barkTex, bumpScale: 2.2, roughness: 1, color: 0xb9a592 });
+
+  const leafC = cv(256, 256), lg = leafC.getContext('2d');
+  for (let i = 0; i < 70; i++) {
+    const a = rnd() * Math.PI * 2, rr = Math.sqrt(rnd()) * 108;
+    const x = 128 + Math.cos(a) * rr, y = 128 + Math.sin(a) * rr;
+    lg.save(); lg.translate(x, y); lg.rotate(rnd() * Math.PI * 2);
+    const L = 20 + rnd() * 16, Wd = 8 + rnd() * 5;
+    lg.fillStyle = `hsl(${92 + rnd() * 28},${42 + rnd() * 20}%,${30 + rnd() * 24}%)`;
+    lg.beginPath(); lg.ellipse(0, 0, L, Wd, 0, 0, 7); lg.fill();
+    lg.strokeStyle = 'rgba(20,50,15,0.55)'; lg.lineWidth = 1.2;
+    lg.beginPath(); lg.moveTo(-L, 0); lg.lineTo(L, 0); lg.stroke();
+    lg.restore();
+  }
+  const leafTex = toTex(leafC, 1, 1);
+  leafTex.wrapS = leafTex.wrapT = THREE.ClampToEdgeWrapping;
+  const leafMat = new THREE.MeshStandardMaterial({ map: leafTex, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.75 });
+  const leafDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: leafTex, alphaTest: 0.5 });
+  const cardGeo = new THREE.PlaneGeometry(1, 1);
+
+  // --- Generation procedurale d'un arbre : tronc, branches recursives, cartes de feuilles ---
+  const UP = new THREE.Vector3(0, 1, 0);
+  function randUnit() {
+    const z = rnd() * 2 - 1, a = rnd() * Math.PI * 2, r = Math.sqrt(1 - z * z);
+    return new THREE.Vector3(r * Math.cos(a), z, r * Math.sin(a));
+  }
+  function makeTreeVariant(trunkH, spread, leafScale) {
+    const parts = [], cards = [];
+    function branch(p, d, len, r, depth) {
+      const e = p.clone().addScaledVector(d, len);
+      const geo = new THREE.CylinderGeometry(r * (depth >= 2 ? 0.5 : 0.7), r, len, depth === 0 ? 10 : 6, 1);
+      geo.applyMatrix4(new THREE.Matrix4().compose(
+        p.clone().add(e).multiplyScalar(0.5), new THREE.Quaternion().setFromUnitVectors(UP, d), new THREE.Vector3(1, 1, 1)));
+      parts.push(geo);
+      if (depth >= 2) {
+        const n = depth === 3 ? 9 : 5;
+        for (let i = 0; i < n; i++) {
+          const q = p.clone().lerp(e, rnd()).addScaledVector(randUnit(), 0.35 + rnd() * 0.6);
+          cards.push(q);
+        }
+      }
+      if (depth < 3) {
+        const n = depth === 0 ? 5 : 3;
+        for (let i = 0; i < n; i++) {
+          const t = depth === 0 ? 0.5 + rnd() * 0.5 : 0.35 + rnd() * 0.65;
+          const s = p.clone().lerp(e, t);
+          const nd = d.clone().multiplyScalar(depth === 0 ? 0.35 : 0.7).addScaledVector(randUnit(), spread);
+          nd.y += 0.28; nd.normalize();
+          branch(s, nd, len * (depth === 0 ? 0.62 : 0.66), r * 0.5, depth + 1);
+        }
+      }
+    }
+    branch(new THREE.Vector3(0, 0, 0), new THREE.Vector3((rnd() - 0.5) * 0.08, 1, (rnd() - 0.5) * 0.08).normalize(), trunkH, 0.2, 0);
+
+    const wood = new THREE.Mesh(mergeGeometries(parts), barkMat);
+    wood.castShadow = true;
+    const leaves = new THREE.InstancedMesh(cardGeo, leafMat, cards.length);
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), c = new THREE.Color();
+    cards.forEach((pos, i) => {
+      e.set((rnd() - 0.5) * 2.4, rnd() * Math.PI * 2, (rnd() - 0.5) * 2.4);
+      q.setFromEuler(e);
+      const s = (1.0 + rnd() * 0.6) * leafScale;
+      m.compose(pos, q, new THREE.Vector3(s, s, s));
+      leaves.setMatrixAt(i, m);
+      leaves.setColorAt(i, c.setHSL(0.24 + rnd() * 0.07, 0.5, 0.62 + rnd() * 0.22));
+    });
+    leaves.castShadow = true;
+    leaves.customDepthMaterial = leafDepth;
+    const g = new THREE.Group(); g.add(wood, leaves);
+    return g;
+  }
+  const variants = [makeTreeVariant(3.1, 0.75, 1.45), makeTreeVariant(3.6, 0.65, 1.3), makeTreeVariant(2.8, 0.9, 1.55)];
+  const trees = [];                                 // pour le balancement au vent
+  function cloneTree(v) {
+    const g = v.clone();
+    g.traverse(o => { if (o.isInstancedMesh) { o.customDepthMaterial = leafDepth; o.castShadow = true; } });
+    return g;
+  }
+
   ARM.forEach((a, k) => { for (const side of [-1, 1]) for (let d = 14; d <= 56; d += 14) {
     if (k === 0 && side === -1 && d >= 42) continue;          // degage la vue telephoto
     const lat = side * 7.2 + (rnd() - 0.5) * 0.6;
     const x = a.o.x * d + a.r.x * lat, z = a.o.y * d + a.r.y * lat;
-    const t = new THREE.Group();
-    const trunk = new THREE.Mesh(trunkG, trunkM); trunk.position.y = 1.5; trunk.castShadow = true;
-    t.add(trunk);
-    const lm = leafMs[Math.floor(rnd() * 3)];
-    for (let n = 0; n < 4; n++) {
-      const l = new THREE.Mesh(leafG, lm);
-      const s = 1.5 + rnd() * 0.7;
-      l.scale.set(s, s * 0.9, s);
-      l.position.set((rnd() - 0.5) * 1.3, 4 + n * 0.5 + rnd() * 0.6, (rnd() - 0.5) * 1.3);
-      l.castShadow = true;
-      t.add(l);
-    }
+    const t = cloneTree(variants[Math.floor(rnd() * variants.length)]);
+    const s = 0.85 + rnd() * 0.3;
+    t.scale.setScalar(s); t.rotation.y = rnd() * Math.PI * 2;
     t.position.set(x, 0.15, z);
     scene.add(t);
+    trees.push({ g: t, ph: rnd() * 6.28 });
   } });
+  window.__trees = trees;                                      // lu par la boucle d'animation
 }
 
 const poleMat = new THREE.MeshStandardMaterial({ color: 0x4d5258, metalness: 0.7, roughness: 0.45 });
@@ -923,7 +965,6 @@ bindRange('rG', 'oG', v => v.toFixed(1) + ' s', v => { S.g = v; });
 bindRange('rO', 'oO', v => v.toFixed(1) + ' s', v => { S.o = v; });
 bindRange('rD', 'oD', v => v + ' %', v => { S.density = v / 100; });
 bindRange('rS', 'oS', v => v.toFixed(1) + 'x', v => { S.speed = v; });
-bindRange('rW', 'oW', v => v + ' %', v => setWet(v / 100));
 bindRange('rP', 'oP', v => v + ' %', v => { S.ped = v / 100; });
 
 const hudDots = { A: document.getElementById('sigA').children, B: document.getElementById('sigB').children };
@@ -975,6 +1016,8 @@ function frame(now) {
     updateTraffic(dt);
     updatePeds(dt);
   }
+  const tw = now / 1000;
+  for (const tr of window.__trees || []) { tr.g.rotation.z = Math.sin(tw * 0.9 + tr.ph) * 0.012; tr.g.rotation.x = Math.cos(tw * 0.7 + tr.ph) * 0.008; }
   updateCam(rdt);
   controls.update();
   updateHUD();
